@@ -28,6 +28,9 @@ public:
 	//! refused for the rest of the query
 	shared_ptr<const vector<GluePartitionInfo>> GetFiltered(ClientContext &context, const HiveScanInfo &scan,
 	                                                        const string &expression, bool &filtered);
+	//! The partitions of the table 'scan' reads when the query's or the transaction's cache holds them, else null:
+	//! loads, prefetches and adds no cache entry
+	shared_ptr<const vector<GluePartitionInfo>> Cached(ClientContext &context, const HiveScanInfo &scan);
 	//! Prefetch the table of 'scan' when a scan first needs partitions. Held weakly: a scan the optimizer removes
 	//! before then is destroyed with its bind data, and its table is not prefetched
 	void RegisterScan(const shared_ptr<const HiveScanInfo> &scan);
