@@ -573,13 +573,20 @@ scan the optimizer removed before then (e.g. `WHERE 1 = 0`) is not. A table alon
 
 A scan that only a constant `LIMIT` and projections read (`SELECT * FROM t LIMIT 10`, through subqueries or views that
 only project, or under `EXPLAIN`; not through a CTE) is planned without an estimate, so planning a partitioned table
-asks Glue for no partitions and S3 for nothing: the scan fetches its partitions when it lists its first files. A
-filter, join, aggregate, `ORDER BY`, `DISTINCT`, window, sample, set operation, a percentage `LIMIT` or a `LIMIT` that
-is not a constant makes it a scan like any other. So does a `LIMIT` above `glue_limit_bound_max_rows` (default 50; 0
-turns this off), and a `LIMIT` with an `OFFSET`, whose skipped rows the scan reads too. DuckDB's late materialization
-rewrites a `LIMIT` above `late_materialization_max_rows` (50) into a join of the scan with a copy of it, after the join
-order and build sides are chosen: when `glue_limit_bound_max_rows` is raised above it, the rows and the join plan stay
-the same, and only `EXPLAIN` shows a low row estimate for the copy.
+asks Glue for no partitions and S3 for nothing. Running it does not load every partition either: the scan fetches
+`GetPartitions` pages of 10, 100 and 1000 partitions (one request each, without segments) only as it needs more files,
+and lists one partition, then as many as are listed together, per page it has. So `LIMIT 1` costs one page of 10
+partitions and one `ListObjectsV2`. It reads no files ahead (as with `read_ahead_depth = 0`) and reports no progress
+until it has listed every file, since both would ask for files the `LIMIT` does not need. It lists as an unmarked scan
+does (loading the partitions unless the pages hold them all), without listing a partition twice, once every partition is
+known (the first page is the last, or a cache holds them), when a partition has files in a subdirectory, and after the
+third page. Each page is logged as a `GlueScan` event `partition_page`, each listing of it as a `listing` with `detail`
+`page`. A filter, join, aggregate, `ORDER BY`, `DISTINCT`, window, sample, set operation, a percentage `LIMIT` or a
+`LIMIT` that is not a constant makes it a scan like any other. So does a `LIMIT` above `glue_limit_bound_max_rows`
+(default 50; 0 turns this off), and a `LIMIT` with an `OFFSET`, whose skipped rows the scan reads too. DuckDB's late
+materialization rewrites a `LIMIT` above `late_materialization_max_rows` (50) into a join of the scan with a copy of it,
+after the join order and build sides are chosen: when `glue_limit_bound_max_rows` is raised above it, the rows and the
+join plan stay the same, and only `EXPLAIN` shows a low row estimate for the copy.
 
 When a request fails, the requests of that catalog not sent yet are not sent (other catalogs still prefetch), and the
 tables not fetched are fetched by their scans as before, which raise the error if it happens again. When Glue throttled

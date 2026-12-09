@@ -103,6 +103,23 @@ shared_ptr<const vector<GluePartitionInfo>> HivePartitionCache::Get(ClientContex
 	});
 }
 
+shared_ptr<const vector<GluePartitionInfo>> HivePartitionCache::Cached(ClientContext &context,
+                                                                       const HiveScanInfo &scan) {
+	if (scan.catalog_name.empty()) {
+		return nullptr;
+	}
+	auto entry =
+	    query_cache.FindGlueTable(HiveQueryCache::TableKey(scan.catalog_name, scan.database_name, scan.table_name));
+	if (entry) {
+		annotated_lock_guard<annotated_mutex> guard(entry->lock);
+		if (entry->partitions) {
+			return entry->partitions;
+		}
+	}
+	auto transaction_cache = GlueTransactionCache::Of(context, GetGlueCatalog(context, scan));
+	return transaction_cache ? transaction_cache->CachedPartitions(scan.database_name, scan.table_name) : nullptr;
+}
+
 shared_ptr<const vector<GluePartitionInfo>> HivePartitionCache::GetFiltered(ClientContext &context,
                                                                             const HiveScanInfo &scan,
                                                                             const string &expression, bool &filtered) {

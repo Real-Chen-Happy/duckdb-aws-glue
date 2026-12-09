@@ -1,4 +1,6 @@
 #include "planning/hive_multi_file_reader.hpp"
+#include "api/glue_api.hpp"
+#include "catalog/glue_catalog.hpp"
 #include "planning/hive_partition_pruning.hpp"
 #include "core/hive_location.hpp"
 #include "planning/glue_partition_expression.hpp"
@@ -19,6 +21,7 @@
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/set.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -94,6 +97,23 @@ idx_t HiveScanInfo::GetPartitionKeyIndex(const string &name) const {
 	return DConstants::INVALID_INDEX;
 }
 
+//! 'loaded' with the partitions of 'paged' first, in their order, so the indexes a paging file list attributed files
+//! with stay valid. A paged partition the load no longer has (dropped since) is kept: files may be attributed to it
+static shared_ptr<const vector<GluePartitionInfo>> PagesFirst(const vector<GluePartitionInfo> &paged,
+                                                              const vector<GluePartitionInfo> &loaded) {
+	auto result = make_shared_ptr<vector<GluePartitionInfo>>(paged);
+	set<vector<string>> seen;
+	for (auto &partition : paged) {
+		seen.insert(partition.values);
+	}
+	for (auto &partition : loaded) {
+		if (!seen.count(partition.values)) {
+			result->push_back(partition);
+		}
+	}
+	return std::move(result);
+}
+
 shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::FetchPartitions(ClientContext &context) const {
 	auto &partition_cache = HiveQueryCache::Get(context)->Partitions();
 	if (partition_expression.empty()) {
@@ -117,6 +137,9 @@ shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::Partitions(ClientConte
 		} else {
 			GlueScanEvent event(Describe(), scan_id, "partitions");
 			partitions = FetchPartitions(context);
+			if (!pages.empty()) {
+				partitions = PagesFirst(*pages.back(), *partitions);
+			}
 			event.partitions = partitions->size();
 			event.Finish();
 			DUCKDB_LOG(context, GlueScanLogType, event);
@@ -145,6 +168,47 @@ bool HiveScanInfo::PartitionsFiltered() const {
 bool HiveScanInfo::PartitionsLoaded() const {
 	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
 	return partitions != nullptr;
+}
+
+shared_ptr<const vector<GluePartitionInfo>> HiveScanInfo::KnownPartitions() const {
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	if (partitions) {
+		return partitions;
+	}
+	if (!pages.empty()) {
+		return pages.back();
+	}
+	return make_shared_ptr<const vector<GluePartitionInfo>>();
+}
+
+optional_idx HiveScanInfo::FetchPartitionPage(ClientContext &context, idx_t page) const {
+	//! Small first: a LIMIT is often met by the first partition's files
+	static constexpr int PAGE_SIZES[LAZY_PARTITION_PAGES] = {10, 100, 1000};
+	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
+	while (pages.size() <= page) {
+		bool last_fetched = !pages.empty() && next_page_token.empty();
+		if (partitions || last_fetched || pages.size() >= LAZY_PARTITION_PAGES || partition_keys.empty() ||
+		    catalog_name.empty()) {
+			return optional_idx();
+		}
+		GlueScanEvent event(Describe(), scan_id, "partition_page");
+		auto &catalog = Catalog::GetCatalog(context, Identifier(catalog_name)).Cast<GlueCatalog>();
+		auto fetched = pages.empty() ? make_shared_ptr<vector<GluePartitionInfo>>()
+		                             : make_shared_ptr<vector<GluePartitionInfo>>(*pages.back());
+		auto before = fetched->size();
+		next_page_token = GlueAPI::GetPartitionsPage(context, catalog, database_name, table_name,
+		                                             PAGE_SIZES[pages.size()], next_page_token, *fetched);
+		event.partitions = fetched->size() - before;
+		pages.push_back(std::move(fetched));
+		if (next_page_token.empty()) {
+			// every page is fetched: they are the partitions, in the order the file lists attributed files with
+			partitions = pages.back();
+		}
+		event.Finish();
+		event.detail = next_page_token.empty() ? "last" : "more";
+		DUCKDB_LOG(context, GlueScanLogType, event);
+	}
+	return pages[page]->size();
 }
 
 void HiveScanInfo::SetPartitions(vector<GluePartitionInfo> partitions_p) {
@@ -178,9 +242,12 @@ optional_idx HiveScanInfo::FindPartitionIndexOfFile(const string &path) const {
 const GluePartitionInfo &HiveScanInfo::GetPartitionOfFile(const string &path) const {
 	auto partition_index = GetPartitionIndexOfFile(path);
 	annotated_lock_guard<annotated_mutex> guard(partitions_lock);
-	// a file is attributed to a partition only after the partitions are loaded, and they are never replaced
-	D_ASSERT(partitions);
-	return (*partitions)[partition_index];
+	// a file is attributed to a partition only once it is known, and neither the loaded partitions nor the pages are
+	// ever released or reordered
+	D_ASSERT(partitions || !pages.empty());
+	auto &known = partitions ? *partitions : *pages.back();
+	D_ASSERT(partition_index < known.size());
+	return known[partition_index];
 }
 
 ErrorData HiveScanInfo::PartitionStorageMismatch(const GluePartitionInfo &partition) const {
@@ -473,6 +540,10 @@ void HiveMultiFileList::PlanListings() const {
 	auto partitions = scan_info->Partitions(client_context);
 	auto indexes = PartitionIndexes();
 	for (auto partition_index : *indexes) {
+		if (partition_index < paged_partitions) {
+			// listed page by page
+			continue;
+		}
 		auto location = ComparableLocation((*partitions)[partition_index].location);
 		// a location with an empty segment below the root ('t//p=x') holds files the root listing leaves out
 		bool empty_segment = location.find("//", root.size() + 1) != string::npos;
@@ -533,11 +604,14 @@ void HiveMultiFileList::PlanListings() const {
 }
 
 void HiveMultiFileList::BuildPartitionLocations() const {
-	if (partition_locations_built) {
+	// while paging, every page adds partitions: built again from those known
+	if (partition_locations_built && paging != PagingState::PAGING) {
 		return;
 	}
 	partition_locations_built = true;
-	auto partitions = scan_info->Partitions(client_context);
+	partition_by_location.clear();
+	shared_locations.clear();
+	auto partitions = ListedPartitions();
 	unordered_map<string, vector<idx_t>> partitions_by_location;
 	for (idx_t i = 0; i < partitions->size(); i++) {
 		auto location = ComparableLocation((*partitions)[i].location);
@@ -568,7 +642,7 @@ void HiveMultiFileList::ThrowIfLocationShared(idx_t owner, const unordered_set<i
 	if (!read) {
 		return;
 	}
-	auto partitions = scan_info->Partitions(client_context);
+	auto partitions = ListedPartitions();
 	// Glue returns partitions in no fixed order (GetPartitions segments): name them in the order of their values
 	vector<idx_t> named = sharing;
 	std::sort(named.begin(), named.end(),
@@ -610,8 +684,8 @@ bool HiveMultiFileList::IsRootListedDataFile(const OpenFileInfo &file, const str
 	return IsDataFile(file, owner.IsValid() ? partitions[owner.GetIndex()].location : root_prefix);
 }
 
-void HiveMultiFileList::ListPartitions(const vector<idx_t> &partition_indexes) const {
-	auto partitions = scan_info->Partitions(client_context);
+bool HiveMultiFileList::ListPartitions(const vector<idx_t> &partition_indexes, bool direct_only) const {
+	auto partitions = ListedPartitions();
 	vector<string> locations;
 	for (auto partition_index : partition_indexes) {
 		auto &partition = (*partitions)[partition_index];
@@ -637,6 +711,15 @@ void HiveMultiFileList::ListPartitions(const vector<idx_t> &partition_indexes) c
 	}
 	executor.ScheduleTasks(std::move(tasks));
 	executor.WorkOnTasks();
+	for (idx_t i = 0; direct_only && i < locations.size(); i++) {
+		auto directory = ComparableLocation(locations[i]) + "/";
+		for (auto &file : listed[i]) {
+			// a data file starts with its listed location (IsDataFile)
+			if (ComparableLocation(file.path).find('/', directory.size()) != string::npos) {
+				return false;
+			}
+		}
+	}
 	PathFilterEvaluator path_evaluator(client_context, path_filters);
 	BuildPartitionLocations();
 	unordered_set<idx_t> reading(partition_indexes.begin(), partition_indexes.end());
@@ -657,6 +740,7 @@ void HiveMultiFileList::ListPartitions(const vector<idx_t> &partition_indexes) c
 			AddFile(std::move(file), optional_idx(partition_indexes[i]));
 		}
 	}
+	return true;
 }
 
 void HiveMultiFileList::AddFile(OpenFileInfo file, optional_idx partition_index) const {
@@ -770,8 +854,97 @@ static string RunningWritePrefix(ClientContext &context, const HiveScanInfo &sca
 	return write_id.empty() ? string() : write_id + "_";
 }
 
+bool HiveMultiFileList::Paging() const {
+	if (paging == PagingState::UNDECIDED) {
+		paging = PagingState::NOT_PAGING;
+		bool every_partition;
+		{
+			annotated_lock_guard<annotated_mutex> guard(indexes_lock);
+			every_partition = !partition_indexes;
+		}
+		// partitions a cache holds cost no request
+		if (every_partition && !planned && !scan_info->partition_keys.empty() && !scan_info->catalog_name.empty() &&
+		    scan_info->limit_bound && !scan_info->PartitionsLoaded() &&
+		    !HiveQueryCache::Get(client_context)->Partitions().Cached(client_context, *scan_info)) {
+			paging = PagingState::PAGING;
+		}
+	}
+	return paging == PagingState::PAGING;
+}
+
+void HiveMultiFileList::StopPaging() const {
+	if (paging == PagingState::PAGING) {
+		// the locations were indexed for the partitions of the pages
+		partition_locations_built = false;
+	}
+	paging = PagingState::NOT_PAGING;
+}
+
+shared_ptr<const vector<GluePartitionInfo>> HiveMultiFileList::ListedPartitions() const {
+	return paging == PagingState::PAGING ? scan_info->KnownPartitions() : scan_info->Partitions(client_context);
+}
+
+bool HiveMultiFileList::ExpandNextPage() const {
+	GlueScanEvent event(scan_info->Describe(), scan_info->scan_id, "listing");
+	while (paged_partitions >= page_end) {
+		auto end = scan_info->FetchPartitionPage(client_context, next_page);
+		if (!end.IsValid()) {
+			return false;
+		}
+		next_page++;
+		page_end = end.GetIndex();
+	}
+	if (scan_info->PartitionsLoaded()) {
+		// every partition is known: the listings PlanListings plans (the table root a page at a time) cost no more
+		return false;
+	}
+	// the first listing is of one partition, which often holds the rows a LIMIT needs; then as many as are listed
+	// together without paging
+	auto batch = paged_partitions == 0 ? idx_t(1) : PartitionsListedTogether(client_context);
+	auto known = scan_info->KnownPartitions();
+	vector<idx_t> listing;
+	for (auto partition_index = paged_partitions; partition_index < page_end && listing.size() < batch;
+	     partition_index++) {
+		scan_info->VerifyConsistentPartitionSerDe((*known)[partition_index]);
+		listing.push_back(partition_index);
+	}
+	auto files_before = expanded_files.size();
+	if (!ListPartitions(listing, true)) {
+		return false;
+	}
+	paged_partitions += listing.size();
+	event.partitions_read = listing.size();
+	event.files = expanded_files.size() - files_before;
+	event.Finish();
+	event.detail = "page";
+	DUCKDB_LOG(client_context, GlueScanLogType, event);
+	return true;
+}
+
+vector<OpenFileInfo> HiveMultiFileList::GetAllFiles() const {
+	{
+		lock_guard<mutex> lck(lock);
+		StopPaging();
+	}
+	return LazyMultiFileList::GetAllFiles();
+}
+
+idx_t HiveMultiFileList::GetTotalFileCount() const {
+	{
+		lock_guard<mutex> lck(lock);
+		StopPaging();
+	}
+	return LazyMultiFileList::GetTotalFileCount();
+}
+
 bool HiveMultiFileList::ExpandNextPath() const {
 	// called with the list's lock held; runs one listing per call
+	if (Paging()) {
+		if (ExpandNextPage()) {
+			return true;
+		}
+		StopPaging();
+	}
 	PlanListings();
 	if (next_job >= listing_jobs.size()) {
 		return false;
@@ -856,6 +1029,10 @@ MultiFileCount HiveMultiFileList::GetFileCount(idx_t min_exact_count) const {
 	if (all_files_expanded) {
 		return MultiFileCount(expanded_files.size(), FileExpansionType::ALL_FILES_EXPANDED);
 	}
+	if (Paging()) {
+		// the partitions are not all known, and planning the listings would load them
+		return MultiFileCount(expanded_files.size() + 1, FileExpansionType::NOT_ALL_FILES_KNOWN);
+	}
 	PlanListings();
 	idx_t remaining = 0;
 	for (idx_t i = next_job; i < listing_jobs.size(); i++) {
@@ -866,6 +1043,8 @@ MultiFileCount HiveMultiFileList::GetFileCount(idx_t min_exact_count) const {
 
 vector<OpenFileInfo> HiveMultiFileList::ListSampleDirectory() const {
 	lock_guard<mutex> lck(lock);
+	// the sample measures the table as the listings plan it
+	StopPaging();
 	PlanListings();
 	vector<OpenFileInfo> files;
 	if (scan_info->partition_keys.empty()) {
@@ -1232,6 +1411,32 @@ static optional_ptr<TableCatalogEntry> HiveScanGetTableEntry(optional_ptr<const 
 	return multi_file_data.multi_file_reader->Cast<HiveMultiFileReader>().ScanInfo().table;
 }
 
+static unique_ptr<GlobalTableFunctionState> HiveScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	auto &info = input.bind_data->Cast<MultiFileBindData>().multi_file_reader->Cast<HiveMultiFileReader>().ScanInfo();
+	auto result = info.format_init_global(context, input);
+	if (info.limit_bound && result) {
+		// read-ahead opens files ahead of decoding, which lists partitions the LIMIT does not need. Without it the
+		// scan runs as with read_ahead_depth = 0
+		result->Cast<MultiFileGlobalState>().read_ahead.reset();
+	}
+	return result;
+}
+
+static double HiveScanProgress(ClientContext &context, const FunctionData *bind_data_p,
+                               const GlobalTableFunctionState *global_state) {
+	auto &info = bind_data_p->Cast<MultiFileBindData>().multi_file_reader->Cast<HiveMultiFileReader>().ScanInfo();
+	if (!info.format_progress) {
+		return -1;
+	}
+	// the format's progress lists files until it knows 100 of them; a limit-bound scan reports 0 until it has
+	// listed everything
+	if (info.limit_bound && global_state->Cast<MultiFileGlobalState>().file_list.GetFileCount().type !=
+	                            FileExpansionType::ALL_FILES_EXPANDED) {
+		return 0;
+	}
+	return info.format_progress(context, bind_data_p, global_state);
+}
+
 static virtual_column_map_t HiveScanGetVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data_p) {
 	auto &bind_data = bind_data_p->Cast<MultiFileBindData>();
 	auto &info = bind_data.multi_file_reader->Cast<HiveMultiFileReader>().ScanInfo();
@@ -1394,6 +1599,10 @@ TableFunction BindHiveScan(ClientContext &context, shared_ptr<HiveScanInfo> scan
 	scan_info->format_cardinality = scan_function.cardinality;
 	scan_function.cardinality = HiveScanCardinality;
 	scan_function.get_table_entry = HiveScanGetTableEntry;
+	scan_info->format_init_global = scan_function.init_global;
+	scan_function.init_global = HiveScanInitGlobal;
+	scan_info->format_progress = scan_function.table_scan_progress;
+	scan_function.table_scan_progress = HiveScanProgress;
 	// EXPLAIN (SQL) shows the scan as the standard reader calls that read its files
 	scan_function.to_sql = HiveScanToSQL;
 	scan_info->format_virtual_columns = scan_function.get_virtual_columns;

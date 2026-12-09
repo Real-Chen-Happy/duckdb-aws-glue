@@ -64,6 +64,10 @@ struct HiveScanInfo : public TableFunctionInfo {
 	//! stay in the plan while filter_pushdown stays enabled for the join filters that prune partitions. Null when the
 	//! reader has none.
 	table_function_pushdown_complex_filter_t format_pushdown_complex_filter = nullptr;
+	//! The init_global and progress functions of the bound file format reader, which BindHiveScan wraps so a
+	//! limit-bound scan lists no files ahead of the rows it needs
+	table_function_init_global_t format_init_global = nullptr;
+	table_function_progress_t format_progress = nullptr;
 	//! The named parameters BindHiveScan bound the file format reader with, which read any of the data files
 	named_argument_map_t reader_parameters;
 
@@ -107,6 +111,18 @@ struct HiveScanInfo : public TableFunctionInfo {
 	//! fetch; empty when no filter could be written
 	void SetPartitionExpression(string expression) const;
 	string PartitionExpression() const;
+	//! The partitions known without loading every one: Partitions() once loaded, otherwise the partitions of the pages
+	//! FetchPartitionPage fetched, in page order. Only appended to: once loaded, Partitions() starts with these in the
+	//! same order, so indexes into either stay valid
+	shared_ptr<const vector<GluePartitionInfo>> KnownPartitions() const;
+	//! The end, as an index into KnownPartitions(), of page 'page' of the table's partitions (the pages start at 0 and
+	//! each ends where the next starts), fetched from Glue (GetPartitions without segments) with the pages before it if
+	//! not yet. Invalid when it is not paged: past the last page, past LAZY_PARTITION_PAGES, or the partitions were
+	//! loaded otherwise. Fetching the last page loads the partitions: Partitions() is then the pages.
+	optional_idx FetchPartitionPage(ClientContext &context, idx_t page) const;
+	//! The pages FetchPartitionPage fetches at most, of 10, 100 and 1000 partitions. Past them the partitions are
+	//! loaded in full: a table that has more is read faster by the segmented load
+	static constexpr idx_t LAZY_PARTITION_PAGES = 3;
 
 private:
 	string FootersCacheKey(bool path_filtered) const;
@@ -117,6 +133,11 @@ private:
 	mutable annotated_mutex partitions_lock;
 	mutable shared_ptr<const vector<GluePartitionInfo>> partitions DUCKDB_GUARDED_BY(partitions_lock);
 	mutable string partition_expression DUCKDB_GUARDED_BY(partitions_lock);
+	//! For each page FetchPartitionPage fetched, the partitions of it and the pages before it, so page i ends at
+	//! pages[i]->size(). All are kept: GetPartitionOfFile hands out references into them
+	mutable vector<shared_ptr<const vector<GluePartitionInfo>>> pages DUCKDB_GUARDED_BY(partitions_lock);
+	//! The GetPartitions token of the next page, empty once the last one is fetched
+	mutable string next_page_token DUCKDB_GUARDED_BY(partitions_lock);
 
 	shared_ptr<const vector<GluePartitionInfo>> FetchPartitions(ClientContext &context) const
 	    DUCKDB_REQUIRES(partitions_lock);
@@ -164,11 +185,30 @@ public:
 	vector<OpenFileInfo> ListSampleDirectory() const;
 	vector<OpenFileInfo> GetDisplayFileList(optional_idx max_files = optional_idx()) const override;
 	unique_ptr<MultiFileList> Copy() const override;
+	//! Every file: stops paging first, as the segmented load reads every partition faster than pages
+	vector<OpenFileInfo> GetAllFiles() const override;
+	idx_t GetTotalFileCount() const override;
 
 protected:
 	bool ExpandNextPath() const override;
 
 private:
+	//! A list of every partition of a Glue table whose scan is limit bound (HiveScanInfo::limit_bound) pages through
+	//! the partitions while none is loaded: each expansion lists the next partitions of the pages fetched, one listing
+	//! each (the first expansion one partition), and fetches the next page (HiveScanInfo::FetchPartitionPage) when it
+	//! has listed them all. It stops paging, and lists the partitions the pages did not as without paging, once every
+	//! partition is known (the last page, or a load), when a page has a partition with files in a subdirectory (it may
+	//! be the location of a partition on a later page, which owns them), past the last page fetched lazily, or when
+	//! asked for every file
+	enum class PagingState : uint8_t { UNDECIDED, PAGING, NOT_PAGING };
+	//! Whether the list pages, decided on first use. Called with the list's lock held
+	bool Paging() const;
+	void StopPaging() const;
+	//! List the next partitions of the pages; false when every partition is known, no page is left to fetch lazily or
+	//! one of them has files in a subdirectory
+	bool ExpandNextPage() const;
+	//! The partitions listings index into: those known so far while paging, else all of them
+	shared_ptr<const vector<GluePartitionInfo>> ListedPartitions() const;
 	//! A listing we still have to do: either the table root (covering the partitions under it) or a batch of
 	//! partitions that each get their own listing
 	struct ListingJob {
@@ -197,8 +237,9 @@ private:
 	//! the job's partitions when the table is partitioned), then takes the rest of the pages already fetched. Returns
 	//! false once the listing is done, so a scan that stops early (LIMIT) stops the listing too
 	bool ListRootUntilFile(ListingJob &job) const;
-	//! Lists the directories of 'partition_indexes' in parallel
-	void ListPartitions(const vector<idx_t> &partition_indexes) const;
+	//! Lists the directories of 'partition_indexes' in parallel. With 'direct_only', adds nothing and returns false
+	//! when a data file is in a subdirectory of its partition's location
+	bool ListPartitions(const vector<idx_t> &partition_indexes, bool direct_only = false) const;
 	//! The files of the partitions the fetched pages of the root listing hold completely, fetching more only until
 	//! they hold one of 'partitions'
 	vector<OpenFileInfo> SampleRootPartitions(const vector<idx_t> &partitions) const;
@@ -244,6 +285,13 @@ private:
 	//! which files there are attributed to) to all of them
 	mutable unordered_map<idx_t, vector<idx_t>> shared_locations;
 	mutable bool partition_locations_built = false;
+	mutable PagingState paging = PagingState::UNDECIDED;
+	//! The next page to fetch while paging, and where the pages fetched end (an index into
+	//! HiveScanInfo::KnownPartitions())
+	mutable idx_t next_page = 0;
+	mutable idx_t page_end = 0;
+	//! The partitions below this index were listed page by page, and are not listed again once the list stops paging
+	mutable idx_t paged_partitions = 0;
 };
 
 //! Bind the reader for the file format (read_parquet, read_csv, read_json or read_avro) over the partitions of
